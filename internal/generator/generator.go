@@ -34,6 +34,7 @@ type Generator struct {
 	rng           *rand.Rand
 	now           func() time.Time
 	prev          map[string]string
+	bags          map[string][]string
 	stablePartyID string
 }
 
@@ -42,6 +43,7 @@ type Generator struct {
 type Result struct {
 	Activity *activity.Activity
 	nextPrev map[string]string
+	nextBags map[string][]string
 }
 
 // New creates a generator with the given seed.
@@ -51,6 +53,7 @@ func New(cfg config.ActivityConfig, seed int64) *Generator {
 		rng:  rand.New(rand.NewSource(seed)),
 		now:  time.Now,
 		prev: make(map[string]string),
+		bags: make(map[string][]string),
 	}
 }
 
@@ -70,6 +73,9 @@ func (g *Generator) Commit(res *Result) {
 		return
 	}
 	g.prev = res.nextPrev
+	if res.nextBags != nil {
+		g.bags = res.nextBags
+	}
 }
 
 // Next generates the next activity without changing the committed state.
@@ -78,13 +84,14 @@ func (g *Generator) Next() *Result {
 	for k, v := range g.prev {
 		next[k] = v
 	}
+	nextBags := cloneBags(g.bags)
 
 	act := &activity.Activity{Instance: g.cfg.Instance}
 
-	if v, ok := g.pickInt("type", g.cfg.Type, next); ok {
+	if v, ok := g.pickInt("type", g.cfg.Type, next, nextBags); ok {
 		act.Type = &v
 	}
-	if v, ok := g.pickInt("status_display_type", g.cfg.StatusDisplayType, next); ok {
+	if v, ok := g.pickInt("status_display_type", g.cfg.StatusDisplayType, next, nextBags); ok {
 		act.StatusDisplayType = &v
 	}
 
@@ -103,40 +110,40 @@ func (g *Generator) Next() *Result {
 			}
 		}
 	}
-	texts := g.assignTexts(slots, next)
+	texts := g.assignTexts(slots, next, nextBags)
 
 	if v, ok := texts["details"]; ok {
 		act.Details = v
-		if u := g.pickString("details_url", g.cfg.DetailsURL, next); u != "" {
+		if u := g.pickString("details_url", g.cfg.DetailsURL, next, nextBags); u != "" {
 			act.DetailsURL = u
 		}
 	}
 	if v, ok := texts["state"]; ok {
 		act.State = v
-		if u := g.pickString("state_url", g.cfg.StateURL, next); u != "" {
+		if u := g.pickString("state_url", g.cfg.StateURL, next, nextBags); u != "" {
 			act.StateURL = u
 		}
 	}
 
 	var assets activity.Assets
 	assetsUsed := false
-	if img := g.pickString("assets.large_image", g.cfg.Assets.LargeImage, next); img != "" {
+	if img := g.pickString("assets.large_image", g.cfg.Assets.LargeImage, next, nextBags); img != "" {
 		assets.LargeImage = img
 		assetsUsed = true
 		if txt, ok := texts["large_text"]; ok {
 			assets.LargeText = txt
 		}
-		if u := g.pickString("assets.large_url", g.cfg.Assets.LargeURL, next); u != "" {
+		if u := g.pickString("assets.large_url", g.cfg.Assets.LargeURL, next, nextBags); u != "" {
 			assets.LargeURL = u
 		}
 	}
-	if img := g.pickString("assets.small_image", g.cfg.Assets.SmallImage, next); img != "" {
+	if img := g.pickString("assets.small_image", g.cfg.Assets.SmallImage, next, nextBags); img != "" {
 		assets.SmallImage = img
 		assetsUsed = true
 		if txt, ok := texts["small_text"]; ok {
 			assets.SmallText = txt
 		}
-		if u := g.pickString("assets.small_url", g.cfg.Assets.SmallURL, next); u != "" {
+		if u := g.pickString("assets.small_url", g.cfg.Assets.SmallURL, next, nextBags); u != "" {
 			assets.SmallURL = u
 		}
 	}
@@ -146,16 +153,23 @@ func (g *Generator) Next() *Result {
 
 	act.Timestamps = g.makeTimestamps()
 	act.Party = g.makeParty()
-	act.Buttons = g.pickButtons(next)
+	act.Buttons = g.pickButtons(next, nextBags)
 
-	return &Result{Activity: act, nextPrev: next}
+	return &Result{Activity: act, nextPrev: next, nextBags: nextBags}
 }
 
 // pickString returns a random value from pool and stores it in next. The value
 // stored in prev under key is avoided when the pool has more than one element.
-func (g *Generator) pickString(key string, pool []string, next map[string]string) string {
+// In shuffle-bag mode values are drawn from a per-field bag without
+// replacement until the whole pool has been used.
+func (g *Generator) pickString(key string, pool []string, next map[string]string, nextBags map[string][]string) string {
 	if len(pool) == 0 {
 		return ""
+	}
+	if g.cfg.ShuffleBag {
+		v := g.drawBag(key, pool, g.prev[key], nextBags)
+		next[key] = v
+		return v
 	}
 	prevIdx := -1
 	if p, ok := g.prev[key]; ok {
@@ -172,9 +186,18 @@ func (g *Generator) pickString(key string, pool []string, next map[string]string
 	return v
 }
 
-func (g *Generator) pickInt(key string, pool []int, next map[string]string) (int, bool) {
+func (g *Generator) pickInt(key string, pool []int, next map[string]string, nextBags map[string][]string) (int, bool) {
 	if len(pool) == 0 {
 		return 0, false
+	}
+	if g.cfg.ShuffleBag {
+		asStrings := make([]string, len(pool))
+		for i, v := range pool {
+			asStrings[i] = strconv.Itoa(v)
+		}
+		v, _ := strconv.Atoi(g.drawBag(key, asStrings, g.prev[key], nextBags))
+		next[key] = strconv.Itoa(v)
+		return v, true
 	}
 	prevIdx := -1
 	if p, ok := g.prev[key]; ok {
@@ -209,7 +232,17 @@ func (g *Generator) pickIndex(n, prevIdx int) int {
 
 // assignTexts distributes values from the shared text pool over the active
 // text slots. It returns slot -> text and writes the chosen values into next.
-func (g *Generator) assignTexts(slots []string, next map[string]string) map[string]string {
+func (g *Generator) assignTexts(slots []string, next map[string]string, nextBags map[string][]string) map[string]string {
+	if g.cfg.ShuffleBag && len(slots) > 0 && len(g.cfg.Texts) >= len(slots) && len(g.cfg.Texts) > 0 {
+		if res, ok := g.assignTextsBag(slots, next, nextBags); ok {
+			return res
+		}
+		delete(nextBags, "texts")
+	}
+	return g.assignTextsRegular(slots, next)
+}
+
+func (g *Generator) assignTextsRegular(slots []string, next map[string]string) map[string]string {
 	res := make(map[string]string, len(slots))
 	n := len(slots)
 	pool := g.cfg.Texts
@@ -347,7 +380,7 @@ func (g *Generator) makeParty() *activity.Party {
 	return party
 }
 
-func (g *Generator) pickButtons(next map[string]string) []activity.Button {
+func (g *Generator) pickButtons(next map[string]string, nextBags map[string][]string) []activity.Button {
 	b := g.cfg.Buttons
 	if !b.Enabled || len(b.Pool) == 0 {
 		next["buttons"] = ""
@@ -374,6 +407,9 @@ func (g *Generator) pickButtons(next map[string]string) []activity.Button {
 	if count == 0 {
 		next["buttons"] = ""
 		return nil
+	}
+	if g.cfg.ShuffleBag {
+		return g.pickButtonsBag(b, count, next, nextBags)
 	}
 
 	prevSig := g.prev["buttons"]
