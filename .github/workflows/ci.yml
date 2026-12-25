@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Тесты и проверки
+    runs-on: ubuntu-latest
+    steps:
+      - name: Код
+        uses: actions/checkout@v7
+
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Форматирование (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Эти файлы нужно отформатировать через gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Тесты
+        run: go test -race -count=1 ./...
+
+      - name: Сборка под все цели
+        run: |
+          set -euo pipefail
+          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
+            echo "Сборка $target"
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build -trimpath ./...
+          done
+
+      - name: Пример конфигурации и --dry-run
+        run: |
+          go run . --version
+          go run . --config config.example.json --dry-run --once > /dev/null

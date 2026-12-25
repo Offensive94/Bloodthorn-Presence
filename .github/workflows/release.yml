@@ -1,0 +1,158 @@
+name: Release
+
+# Релиз создаётся только при пуше тега вида v*.
+# Ручной запуск (workflow_dispatch) собирает артефакты, но релиз не создаёт.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Сборка ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: arm64
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+    steps:
+      - name: Код
+        uses: actions/checkout@v7
+
+      - name: Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Переменные сборки
+        id: vars
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="dev-${GITHUB_SHA::7}"
+          fi
+          package="bloodthorn-presence-${{ matrix.goos }}-${{ matrix.goarch }}"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            file="${package}.zip"
+          else
+            file="${package}.tar.gz"
+          fi
+          {
+            echo "version=${version}"
+            echo "commit=${GITHUB_SHA::7}"
+            echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "package=${package}"
+            echo "file=${file}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Тесты
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: go test -count=1 ./...
+
+      - name: Сборка
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$GOOS" = "windows" ]; then
+            ext=".exe"
+          fi
+          # Внутри архива всегда лежит папка bloodthorn-presence/ — так на неё
+          # ссылаются README и инструкции, независимо от ОС и архитектуры.
+          stage="bloodthorn-presence"
+          mkdir -p "dist/${stage}"
+          go build -trimpath \
+            -ldflags "-s -w -X main.version=${{ steps.vars.outputs.version }} -X main.commit=${{ steps.vars.outputs.commit }} -X main.buildDate=${{ steps.vars.outputs.build_date }}" \
+            -o "dist/${stage}/bloodthorn-presence${ext}" .
+          cp config.example.json "dist/${stage}/config.json"
+          cp config.example.json "dist/${stage}/config.example.json"
+          cp config.schema.json "dist/${stage}/config.schema.json"
+          cp README.md "dist/${stage}/README.md"
+          ls -la "dist/${stage}"
+
+      - name: Упаковка
+        run: |
+          set -euo pipefail
+          file="${{ steps.vars.outputs.file }}"
+          mkdir -p release
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd dist && zip -r -9 "../release/${file}" "bloodthorn-presence")
+          else
+            tar -C dist -czf "release/${file}" "bloodthorn-presence"
+          fi
+          ls -l "release/${file}"
+
+      - name: Артефакт
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.vars.outputs.package }}
+          path: release/${{ steps.vars.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: GitHub Release
+    # Только пуш тега; workflow_dispatch релиз не создаёт.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Код
+        uses: actions/checkout@v7
+
+      - name: Скачать артефакты
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Контрольные суммы и описание релиза
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "Bloodthorn Presence ${{ github.ref_name }}"
+            echo
+            echo "Готовые сборки для Windows и Linux (x64 и arm64)."
+            echo
+            echo "### Контрольные суммы SHA256"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo 'Файл `SHA256SUMS.txt` приложен к релизу. Как проверить сумму — см. раздел «Проверка SHA256» в README.'
+          } > ../RELEASE_NOTES.md
+          cat ../RELEASE_NOTES.md
+
+      - name: Создать релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* \
+            --title "Bloodthorn Presence $TAG" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag
