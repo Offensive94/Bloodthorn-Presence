@@ -1,11 +1,8 @@
 name: Release
 
-# Релиз создаётся только при пуше тега вида v*.
-# Ручной запуск (workflow_dispatch) собирает артефакты, но релиз не создаёт.
+# Каждый push создаёт отдельный prerelease с готовыми архивами.
 on:
   push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -110,8 +107,6 @@ jobs:
 
   release:
     name: GitHub Release
-    # Только пуш тега; workflow_dispatch релиз не создаёт.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -149,10 +144,10 @@ jobs:
       - name: Создать релиз
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_id) }}
         run: |
           set -euo pipefail
           gh release create "$TAG" dist/* \
             --title "Bloodthorn Presence $TAG" \
             --notes-file RELEASE_NOTES.md \
-            --verify-tag
+            --prerelease
