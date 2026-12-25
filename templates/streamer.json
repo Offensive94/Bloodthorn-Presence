@@ -1,0 +1,58 @@
+{
+  "$schema": "./config.schema.json",
+  "client_id": "123456789012345678",
+  "interval_ms": 4000,
+  "activity": {
+    "type": [0, 2, 3],
+    "status_display_type": [0, 1, 2],
+    "shuffle_bag": true,
+    "text_fields": ["details", "state", "large_text", "small_text"],
+    "texts": [
+      "Текст 1",
+      "Текст 2",
+      "Текст 3",
+      "Текст 4",
+      "Текст 5",
+      "Текст 6",
+      "Текст 7",
+      "Текст 8",
+      "Текст 9",
+      "Текст 10"
+    ],
+    "details_url": [
+      "https://example.com/details-1",
+      "https://example.com/details-2"
+    ],
+    "state_url": [
+      "https://example.com/state-1",
+      "https://example.com/state-2"
+    ],
+    "timestamps": {
+      "mode": "both",
+      "elapsed_minutes": [30, 240],
+      "remaining_minutes": [60, 240]
+    },
+    "assets": {
+      "large_image": ["https://placehold.co/1024x1024/png?text=LIVE"],
+      "large_url": ["https://example.com/live"],
+      "small_image": ["https://placehold.co/128x128/png?text=ON"],
+      "small_url": ["https://example.com/status"]
+    },
+    "party": {
+      "enabled": true,
+      "current": [1, 3],
+      "max": [3, 6],
+      "id": "random"
+    },
+    "buttons": {
+      "enabled": true,
+      "min_count": 1,
+      "max_count": 2,
+      "pool": [
+        { "label": "Смотреть", "url": "https://example.com/watch" },
+        { "label": "Канал", "url": "https://example.com/channel" },
+        { "label": "Сообщество", "url": "https://example.com/community" }
+      ]
+    }
+  }
+}

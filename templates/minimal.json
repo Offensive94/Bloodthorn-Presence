@@ -1,0 +1,14 @@
+{
+  "$schema": "./config.schema.json",
+  "client_id": "123456789012345678",
+  "interval_ms": 5000,
+  "activity": {
+    "text_fields": ["details", "state"],
+    "texts": [
+      "Текст 1",
+      "Текст 2",
+      "Текст 3",
+      "Текст 4"
+    ]
+  }
+}
