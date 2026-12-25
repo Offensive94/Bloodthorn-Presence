@@ -28,6 +28,9 @@ var (
 	version   = "dev"
 	commit    = "none"
 	buildDate = "unknown"
+	// defaultMode is "gui" for the main binary and "console" for the
+	// separate console build (set via -ldflags "-X main.defaultMode=console").
+	defaultMode = "gui"
 )
 
 const (
@@ -39,10 +42,34 @@ const (
 
 type options struct {
 	configPath  string
+	profile     string
 	dryRun      bool
 	once        bool
 	verbose     bool
 	showVersion bool
+	logFile     string
+	headless    bool
+	gui         bool
+
+	// One-shot actions.
+	initMode      bool
+	initTemplate  string
+	initClientID  string
+	initForce     bool
+	check         bool
+	pretty        bool
+	doctor        bool
+	status        bool
+	pause         bool
+	resume        bool
+	next          bool
+	reload        bool
+	stop          bool
+	show          bool
+	rollback      bool
+	switchProfile string
+	importFile    string
+	exportFile    string
 }
 
 func main() {
@@ -55,22 +82,47 @@ func main() {
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	if err := run(ctx, opts, logger); err != nil {
+	err := dispatch(ctx, opts, logger)
+	stop()
+	if err != nil {
 		logger.Printf("Ошибка: %v", err)
-		stop()
 		os.Exit(1)
 	}
-	stop()
 }
 
 func parseFlags() options {
 	fs := flag.NewFlagSet("bloodthorn-presence", flag.ExitOnError)
 	var opts options
 	fs.StringVar(&opts.configPath, "config", "", "путь к config.json (по умолчанию: рядом с программой, в текущей папке, затем в каталоге конфигурации пользователя)")
+	fs.StringVar(&opts.profile, "profile", "", "профиль из папки profiles (запуск с ним или переключение уже запущенного экземпляра)")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "не подключаться к Discord, а печатать сгенерированные активности (JSON) в stdout")
 	fs.BoolVar(&opts.once, "once", false, "сгенерировать одно обновление, отправить его (или напечатать с --dry-run) и выйти")
 	fs.BoolVar(&opts.verbose, "verbose", false, "подробный лог: каждая отправленная активность и ответы Discord")
+	fs.StringVar(&opts.logFile, "log-file", "", "писать лог в файл с ротацией (1 МиБ × 3 файла)")
+	fs.BoolVar(&opts.headless, "headless", false, "запустить без окна и трея (консольный режим)")
+	fs.BoolVar(&opts.gui, "gui", false, "запустить с окном (по умолчанию для GUI-сборки)")
 	fs.BoolVar(&opts.showVersion, "version", false, "показать версию и выйти")
+
+	fs.BoolVar(&opts.initMode, "init", false, "создать config.json из шаблона и выйти (--template, --client-id, --force)")
+	fs.StringVar(&opts.initTemplate, "template", "full", "шаблон для --init: minimal, full, buttons, images, streamer")
+	fs.StringVar(&opts.initClientID, "client-id", "", "Application ID для --init (если не указан, останется placeholder)")
+	fs.BoolVar(&opts.initForce, "force", false, "перезаписать существующий файл при --init")
+	fs.BoolVar(&opts.check, "check", false, "проверить конфигурацию и выйти")
+	fs.BoolVar(&opts.pretty, "pretty", false, "напечатать конфигурацию в отформатированном виде и выйти")
+	fs.BoolVar(&opts.doctor, "doctor", false, "диагностика: конфигурация, Discord IPC, запущенный экземпляр, окружение")
+
+	fs.BoolVar(&opts.status, "status", false, "показать состояние запущенного экземпляра")
+	fs.BoolVar(&opts.pause, "pause", false, "приостановить обновления запущенного экземпляра")
+	fs.BoolVar(&opts.resume, "resume", false, "продолжить обновления запущенного экземпляра")
+	fs.BoolVar(&opts.next, "next", false, "отправить следующее обновление прямо сейчас")
+	fs.BoolVar(&opts.reload, "reload", false, "перечитать конфигурацию запущенного экземпляра")
+	fs.BoolVar(&opts.stop, "stop", false, "остановить запущенный экземпляр")
+	fs.BoolVar(&opts.show, "show", false, "показать окно запущенного экземпляра")
+	fs.BoolVar(&opts.rollback, "rollback", false, "откатить конфигурацию к резервной копии")
+	fs.StringVar(&opts.switchProfile, "switch-profile", "", "переключить профиль запущенного экземпляра")
+	fs.StringVar(&opts.importFile, "import", "", "импортировать конфигурацию из файла в запущенный экземпляр")
+	fs.StringVar(&opts.exportFile, "export", "", "экспортировать конфигурацию запущенного экземпляра в файл (или - в stdout)")
+
 	fs.Usage = func() {
 		out := fs.Output()
 		fmt.Fprintf(out, "Bloodthorn Presence %s — ротация настроек Discord Rich Presence.\n\n", version)
@@ -89,31 +141,30 @@ func parseFlags() options {
 	return opts
 }
 
+// run executes the engine in the foreground (used by --dry-run, --once and
+// the normal service run).
 func run(ctx context.Context, opts options, logger *log.Logger) error {
-	cfgPath, err := findConfigPath(opts.configPath)
+	res, err := resolveInitialConfig(opts.configPath, opts.profile)
 	if err != nil {
 		return err
 	}
-	cfg, raw, err := config.Load(cfgPath)
-	if err != nil {
-		return err
-	}
+	cfg := res.Config
 
 	if cfg.ClientID == config.PlaceholderClientID {
 		if !opts.dryRun {
-			return fmt.Errorf("в %s указан client_id из примера (%s). Создайте приложение на https://discord.com/developers/applications и впишите его Application ID", cfgPath, config.PlaceholderClientID)
+			return fmt.Errorf("в %s указан client_id из примера (%s). Создайте приложение на https://discord.com/developers/applications и впишите его Application ID (или запустите --init --client-id ВАШ_ID)", res.Path, config.PlaceholderClientID)
 		}
 		logger.Print("Внимание: client_id пока равен примеру — для реального запуска замените его на Application ID.")
 	}
 
 	if opts.dryRun {
-		return runDryRun(ctx, opts, cfg, cfgPath, raw, logger)
+		return runDryRun(ctx, opts, cfg, res.Path, res.Raw, logger)
 	}
 	if opts.once {
 		gen := generator.New(cfg.Activity, newSeed())
 		return sendOnce(ctx, opts, cfg, gen, logger)
 	}
-	return runLive(ctx, opts, cfg, cfgPath, raw, logger)
+	return runDaemon(ctx, opts, res, logger)
 }
 
 // findConfigPath resolves the configuration file location. An explicit flag or
@@ -175,7 +226,7 @@ func findConfigPath(flagPath string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("config.json не найден. Поиск выполнялся здесь:\n  - %s\nСкопируйте config.example.json в config.json рядом с программой и укажите client_id (или передайте путь через --config)",
+	return "", fmt.Errorf("config.json не найден. Поиск выполнялся здесь:\n  - %s\nСкопируйте config.example.json в config.json рядом с программой и укажите client_id (или передайте путь через --config, либо создайте файл через --init)",
 		strings.Join(candidates, "\n  - "))
 }
 
@@ -183,20 +234,26 @@ func findConfigPath(flagPath string) (string, error) {
 // reports changes. An invalid new file is logged once and ignored, so the
 // program keeps running with the last valid configuration.
 type configWatcher struct {
-	path    string
-	modTime time.Time
-	size    int64
-	hash    [32]byte
-	lastErr string
+	path           string
+	modTime        time.Time
+	size           int64
+	hash           [32]byte
+	lastErr        string
+	lastAppliedRaw []byte
 }
 
 func newConfigWatcher(path string, raw []byte) *configWatcher {
-	w := &configWatcher{path: path, hash: sha256.Sum256(raw)}
+	w := &configWatcher{path: path, hash: sha256.Sum256(raw), lastAppliedRaw: append([]byte(nil), raw...)}
 	if fi, err := os.Stat(path); err == nil {
 		w.modTime = fi.ModTime()
 		w.size = fi.Size()
 	}
 	return w
+}
+
+// raw returns the content of the last successfully applied version.
+func (w *configWatcher) raw() []byte {
+	return append([]byte(nil), w.lastAppliedRaw...)
 }
 
 func (w *configWatcher) check() (newCfg *config.Config, changed bool, logMsg string) {
@@ -250,6 +307,7 @@ func (w *configWatcher) check() (newCfg *config.Config, changed bool, logMsg str
 		return nil, false, msg
 	}
 	w.hash = h
+	w.lastAppliedRaw = append(w.lastAppliedRaw[:0], raw...)
 	w.lastErr = ""
 	return newCfg, true, ""
 }
@@ -360,272 +418,6 @@ func sendOnce(ctx context.Context, opts options, cfg *config.Config, gen *genera
 	}
 	gen.Commit(res)
 	logger.Print("Активность отправлена.")
-	return nil
-}
-
-func runLive(ctx context.Context, opts options, cfg *config.Config, cfgPath string, raw []byte, logger *log.Logger) error {
-	gen := generator.New(cfg.Activity, newSeed())
-	watcher := newConfigWatcher(cfgPath, raw)
-	eff := cfg.EffectiveInterval()
-	logStartup(logger, cfg, eff)
-
-	var (
-		client        *rpc.Client
-		nextConnectAt time.Time
-		nextSendAt    time.Time
-		lastSendAt    time.Time
-		pauseUntil    time.Time
-		backoffIdx    int
-		lastConnLog   string
-		lastSendErr   string
-	)
-
-	backoffSteps := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second}
-	nextBackoff := func() time.Duration {
-		if backoffIdx >= len(backoffSteps) {
-			return backoffSteps[len(backoffSteps)-1]
-		}
-		d := backoffSteps[backoffIdx]
-		if backoffIdx < len(backoffSteps)-1 {
-			backoffIdx++
-		}
-		return d
-	}
-	resetBackoff := func() {
-		backoffIdx = 0
-		lastConnLog = ""
-	}
-	rateLimitPause := func() time.Duration {
-		return time.Duration(cfg.RateLimit.PauseSeconds) * time.Second
-	}
-
-	applyReload := func() {
-		newCfg, changed, msg := watcher.check()
-		if msg != "" {
-			logger.Print(msg)
-		}
-		if !changed {
-			return
-		}
-		if newCfg.ClientID == config.PlaceholderClientID {
-			logger.Printf("Новая конфигурация %s не применена: client_id равен значению из примера (%s)", cfgPath, config.PlaceholderClientID)
-			return
-		}
-
-		old := cfg
-		cfg = newCfg
-		gen.Update(cfg.Activity)
-		eff = cfg.EffectiveInterval()
-		logger.Printf("Конфигурация перезагружена: интервал отправки %s", eff)
-
-		now := time.Now()
-		if client != nil {
-			cand := now
-			if !lastSendAt.IsZero() {
-				if next := lastSendAt.Add(eff); next.After(cand) {
-					cand = next
-				}
-			}
-			if pauseUntil.After(cand) {
-				cand = pauseUntil
-			}
-			nextSendAt = cand
-		}
-
-		if cfg.ClientID != old.ClientID || cfg.IPCPath != old.IPCPath {
-			if client != nil {
-				// Best-effort clear of the old presence before switching apps.
-				clearCtx, cancel := context.WithTimeout(context.Background(), clearTimeout)
-				_ = client.SetActivity(clearCtx, nil, clearTimeout)
-				cancel()
-				client.Close()
-				client = nil
-				logger.Print("client_id или ipc_path изменён — переподключаюсь к Discord")
-			}
-			resetBackoff()
-			nextConnectAt = now
-			if pauseUntil.After(nextConnectAt) {
-				nextConnectAt = pauseUntil
-			}
-		}
-	}
-
-	waitTimer := time.NewTimer(time.Hour)
-	if !waitTimer.Stop() {
-		<-waitTimer.C
-	}
-	defer waitTimer.Stop()
-	cfgTicker := time.NewTicker(configCheckInterval)
-	defer cfgTicker.Stop()
-
-loop:
-	for {
-		// 1. Detect a connection that ended while we were idle.
-		if client != nil {
-			select {
-			case <-client.Done():
-				connErr := client.Err()
-				client.Close()
-				client = nil
-				if rpc.IsRateLimited(connErr) {
-					pause := rateLimitPause()
-					pauseUntil = time.Now().Add(pause)
-					nextConnectAt = pauseUntil
-					logger.Printf("Discord ограничил частоту обновлений (close 4002). Пауза %s, затем переподключение.", pause)
-				} else {
-					logger.Printf("Соединение с Discord потеряно (%v). Переподключение...", describeRPCError(connErr))
-					nextConnectAt = time.Now().Add(nextBackoff())
-				}
-			default:
-			}
-		}
-
-		// 2. Connect when disconnected and the retry time has come.
-		now := time.Now()
-		if client == nil && !now.Before(nextConnectAt) && !now.Before(pauseUntil) {
-			c, path, err := rpc.Open(ctx, rpc.Candidates(cfg.IPCPath), cfg.ClientID, rpc.DefaultDialTimeout, rpc.DefaultHandshakeTimeout)
-			if ctx.Err() != nil {
-				break loop
-			}
-			if err != nil {
-				now = time.Now()
-				if rpc.IsRateLimited(err) {
-					pause := rateLimitPause()
-					pauseUntil = now.Add(pause)
-					nextConnectAt = pauseUntil
-					msg := fmt.Sprintf("Discord ограничил частоту (close 4002 при подключении). Пауза %s.", pause)
-					if msg != lastConnLog {
-						logger.Print(msg)
-						lastConnLog = msg
-					}
-				} else {
-					msg := fmt.Sprintf("Не удалось подключиться к Discord: %v", describeRPCError(err))
-					if msg != lastConnLog {
-						logger.Printf("%s. Повторяю попытки в фоне.", msg)
-						lastConnLog = msg
-					}
-					nextConnectAt = now.Add(nextBackoff())
-				}
-			} else {
-				client = c
-				resetBackoff()
-				logger.Printf("Подключено к Discord (%s)", path)
-				if pauseUntil.After(now) {
-					nextSendAt = pauseUntil
-				} else {
-					nextSendAt = now
-				}
-			}
-		}
-
-		// 3. Send the next generated activity when it is due.
-		now = time.Now()
-		if client != nil && !now.Before(nextSendAt) && !now.Before(pauseUntil) {
-			res := gen.Next()
-			if opts.verbose {
-				if payload, err := jsonx.Marshal(res.Activity); err == nil {
-					logger.Printf("SET_ACTIVITY → %s", payload)
-				}
-			}
-			sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
-			err := client.SetActivity(sendCtx, res.Activity, sendTimeout)
-			cancel()
-			if ctx.Err() != nil {
-				break loop
-			}
-			now = time.Now()
-
-			var rpcErr *rpc.RPCError
-			switch {
-			case err == nil:
-				gen.Commit(res)
-				lastSendAt = now
-				nextSendAt = now.Add(eff)
-				lastSendErr = ""
-			case rpc.IsRateLimited(err):
-				pause := rateLimitPause()
-				pauseUntil = now.Add(pause)
-				nextSendAt = pauseUntil
-				// Если Discord закрыл соединение (close 4002), переподключаемся
-				// после паузы. Иначе (ERROR 5010) соединение остаётся живым.
-				var closeErr *rpc.CloseError
-				if errors.As(err, &closeErr) {
-					client.Close()
-					client = nil
-					nextConnectAt = pauseUntil
-				}
-				logger.Printf("Discord ограничил частоту обновлений (%v). Пауза %s, затем продолжу.", err, pause)
-			case errors.As(err, &rpcErr):
-				nextSendAt = now.Add(eff)
-				msg := fmt.Sprintf("Discord отклонил обновление: %v", err)
-				if msg != lastSendErr {
-					logger.Print(msg)
-					lastSendErr = msg
-				}
-			default:
-				client.Close()
-				client = nil
-				logger.Printf("Соединение с Discord потеряно при отправке: %v. Переподключение...", err)
-				nextConnectAt = now.Add(nextBackoff())
-			}
-		}
-
-		// 4. Sleep until the next timer, config check, signal or disconnect.
-		wake := now
-		if client == nil {
-			if nextConnectAt.After(wake) {
-				wake = nextConnectAt
-			}
-		} else {
-			if nextSendAt.After(wake) {
-				wake = nextSendAt
-			}
-		}
-		if pauseUntil.After(wake) {
-			wake = pauseUntil
-		}
-		delay := time.Until(wake)
-		if delay < 0 {
-			delay = 0
-		}
-
-		if !waitTimer.Stop() {
-			select {
-			case <-waitTimer.C:
-			default:
-			}
-		}
-		waitTimer.Reset(delay)
-
-		var clientDone <-chan struct{}
-		if client != nil {
-			clientDone = client.Done()
-		}
-
-		select {
-		case <-ctx.Done():
-			break loop
-		case <-cfgTicker.C:
-			applyReload()
-		case <-waitTimer.C:
-		case <-clientDone:
-		}
-	}
-
-	// Graceful shutdown: try to remove the presence, then close the pipe.
-	if client != nil {
-		clearCtx, cancel := context.WithTimeout(context.Background(), clearTimeout)
-		if err := client.SetActivity(clearCtx, nil, clearTimeout); err != nil {
-			if opts.verbose {
-				logger.Printf("Не удалось сбросить активность: %v", err)
-			}
-		} else if opts.verbose {
-			logger.Print("Активность сброшена.")
-		}
-		cancel()
-		client.Close()
-	}
-	logger.Print("Остановлено.")
 	return nil
 }
 
