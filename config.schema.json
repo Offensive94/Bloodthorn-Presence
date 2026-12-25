@@ -1,0 +1,309 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodthorn-presence.invalid/config.schema.json",
+  "title": "Bloodthorn Presence — конфигурация",
+  "description": "Схема файла config.json для Bloodthorn Presence. Программа при запуске выполняет собственную проверку, поэтому schema — это вспомогательный инструмент для редакторов (подсказки и подсветка ошибок), а не единственный источник истины.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["client_id"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Ссылка на эту JSON Schema (нужна только редакторам, программа её игнорирует)."
+    },
+    "client_id": {
+      "type": "string",
+      "pattern": "^[0-9]{15,22}$",
+      "description": "Application ID вашего приложения из Discord Developer Portal. Только цифры, 15–22 символа. Значение из примера 123456789012345678 не подойдёт для реального запуска."
+    },
+    "interval_ms": {
+      "type": "integer",
+      "minimum": 250,
+      "maximum": 3600000,
+      "default": 2000,
+      "description": "Желаемый интервал между обновлениями в миллисекундах. Если включён rate_limit, фактический интервал не может быть короче window_seconds / max_updates (по умолчанию 4000 мс)."
+    },
+    "rate_limit": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Умное ограничение частоты: не даёт превысить лимит Discord (примерно 5 обновлений за 20 секунд) и задаёт паузу при ответах 5010 / close 4002.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Включить умное ограничение. При false обновления отправляются строго каждые interval_ms — на свой риск."
+        },
+        "max_updates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 5,
+          "description": "Сколько обновлений разрешено за окно window_seconds."
+        },
+        "window_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 20,
+          "description": "Длина окна ограничения в секундах (у Discord — 20)."
+        },
+        "pause_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 20,
+          "description": "Пауза в секундах, если Discord всё-таки ответил ошибкой 5010 или закрыл соединение с кодом 4002."
+        }
+      }
+    },
+    "ipc_path": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "Необязательный путь к IPC-сокету (Linux) или именованной трубе (Windows). Если задан, другие пути не проверяются; переменные окружения не раскрываются. Пример для Flatpak: /run/user/1000/app/com.discordapp.Discord/discord-ipc-0 (подставьте фактическое значение XDG_RUNTIME_DIR)."
+    },
+    "activity": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Пулы значений, из которых на каждом тике собирается новое Rich Presence-активность.",
+      "properties": {
+        "type": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [0],
+          "description": "Тип активности: 0 — Playing, 2 — Listening, 3 — Watching, 5 — Competing. Пустой массив — не передавать поле.",
+          "items": {
+            "type": "integer",
+            "enum": [0, 2, 3, 5]
+          }
+        },
+        "status_display_type": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Что показывать в строке статуса: 0 — имя приложения, 1 — state, 2 — details. Пустой массив или отсутствие поля — не передавать.",
+          "items": {
+            "type": "integer",
+            "enum": [0, 1, 2]
+          }
+        },
+        "instance": {
+          "type": "boolean",
+          "default": false,
+          "description": "Передавать поле instance=true (обычно не требуется)."
+        },
+        "text_fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Какие текстовые поля заполнять из общего пула texts. Если поле не указано: details, state, а также large_text при непустом large_image и small_text при непустом small_image.",
+          "items": {
+            "type": "string",
+            "enum": ["details", "state", "large_text", "small_text"]
+          }
+        },
+        "texts": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Общий пул текстов для details, state, large_text и small_text. Одно значение не повторяется в одном и том же поле два тика подряд. Строки не длиннее 128 символов, без переносов строк.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[^\r\n]+$"
+          }
+        },
+        "details_url": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Пул ссылок для details_url (открывается по клику на details). Требует поле details в text_fields.",
+          "items": {
+            "$ref": "#/$defs/url"
+          }
+        },
+        "state_url": {
+          "type": "array",
+          "uniqueItems": true,
+          "description": "Пул ссылок для state_url. Требует поле state в text_fields.",
+          "items": {
+            "$ref": "#/$defs/url"
+          }
+        },
+        "timestamps": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Случайные метки времени, которые пересоздаются на каждом тике.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["off", "elapsed", "remaining", "both", "random"],
+              "default": "off",
+              "description": "off — без меток; elapsed — счётчик «прошло» (start); remaining — счётчик «осталось» (end); both — оба; random — каждый тик случайно выбирается elapsed, remaining или both."
+            },
+            "elapsed_minutes": {
+              "$ref": "#/$defs/range",
+              "default": [1, 180],
+              "description": "Диапазон [мин, макс] в минутах для start: start = сейчас − случайное число минут."
+            },
+            "remaining_minutes": {
+              "$ref": "#/$defs/range",
+              "default": [1, 180],
+              "description": "Диапазон [мин, макс] в минутах для end: end = сейчас + случайное число минут."
+            }
+          }
+        },
+        "assets": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Пулы изображений и ссылок для блока assets.",
+          "properties": {
+            "large_image": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "Пул больших изображений: ключи загруженных ассетов (например, large_icon) или прямые https-ссылки на картинки.",
+              "items": {
+                "$ref": "#/$defs/asset"
+              }
+            },
+            "large_url": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "Пул ссылок large_url (клик по большой картинке). Требует непустой large_image.",
+              "items": {
+                "$ref": "#/$defs/url"
+              }
+            },
+            "small_image": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "Пул маленьких изображений: ключи загруженных ассетов или прямые https-ссылки.",
+              "items": {
+                "$ref": "#/$defs/asset"
+              }
+            },
+            "small_url": {
+              "type": "array",
+              "uniqueItems": true,
+              "description": "Пул ссылок small_url (клик по маленькой картинке). Требует непустой small_image.",
+              "items": {
+                "$ref": "#/$defs/url"
+              }
+            }
+          }
+        },
+        "party": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Случайный размер пати (например, «3 из 8»).",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Включить блок party."
+            },
+            "current": {
+              "$ref": "#/$defs/partyRange",
+              "default": [1, 8],
+              "description": "Диапазон [мин, макс] для текущего размера пати."
+            },
+            "max": {
+              "$ref": "#/$defs/partyRange",
+              "default": [8, 16],
+              "description": "Диапазон [мин, макс] для максимального размера пати. Верхняя граница current не может быть больше верхней границы max; если случайное значение max окажется меньше current, оно поднимается до current."
+            },
+            "id": {
+              "type": "string",
+              "default": "random",
+              "maxLength": 128,
+              "pattern": "^[^\r\n]*$",
+              "description": "random — новый случайный id (32 hex-символа) каждый тик; stable — один случайный id на всё время работы; none — не передавать id; любая другая строка — фиксированный id."
+            }
+          }
+        },
+        "buttons": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Случайные кнопки Rich Presence (максимум две). Метка и ссылка всегда берутся парой из pool.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Включить кнопки."
+            },
+            "min_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2,
+              "default": 1,
+              "description": "Минимальное число кнопок за тик."
+            },
+            "max_count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2,
+              "default": 2,
+              "description": "Максимальное число кнопок за тик (не больше 2 и не больше размера pool)."
+            },
+            "pool": {
+              "type": "array",
+              "description": "Пул кнопок. Нужен хотя бы один элемент при enabled=true.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["label", "url"],
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[^\r\n]+$",
+                    "description": "Надпись на кнопке, 1–32 символа."
+                  },
+                  "url": {
+                    "$ref": "#/$defs/url",
+                    "description": "Ссылка кнопки (http или https)."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "url": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^https?://[^\\s]+$",
+      "description": "Ссылка http:// или https:// длиной до 512 символов, без пробелов."
+    },
+    "asset": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^\\s]+$",
+      "description": "Ключ загруженного ассета (например, large_icon) или прямая http(s)-ссылка на изображение; без пробелов."
+    },
+    "range": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 525600
+      },
+      "description": "Пара [мин, макс], где 0 ≤ мин ≤ макс ≤ 525600 (один год в минутах)."
+    },
+    "partyRange": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100000
+      },
+      "description": "Пара [мин, макс], где 1 ≤ мин ≤ макс ≤ 100000."
+    }
+  }
+}
