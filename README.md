@@ -97,7 +97,18 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bloodthorn-presence .
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bloodthorn-presence.exe .
 ```
 
-Единственная внешняя зависимость — `github.com/Microsoft/go-winio` (нужна только для именованных труб Windows и подтягивается автоматически при сборке). Проверки и тесты: `gofmt -l .`, `go vet ./...`, `go test ./...`.
+Основная сборка запускает GUI по умолчанию. На Linux используется нативный GTK3, без Electron. Консольный вариант можно собрать отдельно:
+
+```bash
+./build.sh                 # создаст два бинарника в dist/
+./dist/bloodthorn-presence-console --config config.json
+```
+
+У обоих бинарников остаются флаги `--gui` и `--headless`. Linux GUI требует установленный GTK3 runtime; если его нет, используй `--headless` или консольный бинарник.
+
+Настройки сохраняются в JSON-профилях рядом с `config.json`, в каталоге `profiles/`. Активный профиль запоминается в пользовательском `state.json` и выбирается при следующем запуске. Профиль можно переключить через GUI или `--profile NAME`.
+
+Единственная внешняя зависимость для RPC — `github.com/Microsoft/go-winio` (нужна для именованных труб Windows). Для GTK Linux используются системные библиотеки через динамическую загрузку.
 
 ## Быстрый старт
 
