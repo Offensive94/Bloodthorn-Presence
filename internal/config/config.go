@@ -58,6 +58,7 @@ type ActivityConfig struct {
 	StatusDisplayType []int            `json:"status_display_type,omitempty"`
 	Instance          bool             `json:"instance,omitempty"`
 	TextFields        []string         `json:"text_fields,omitempty"`
+	ShuffleBag        bool             `json:"shuffle_bag,omitempty"`
 	Texts             []string         `json:"texts,omitempty"`
 	DetailsURL        []string         `json:"details_url,omitempty"`
 	StateURL          []string         `json:"state_url,omitempty"`
