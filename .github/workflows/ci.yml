@@ -48,3 +48,5 @@ jobs:
         run: |
           go run . --version
           go run . --config config.example.json --dry-run --once > /dev/null
+          ./build.sh /tmp/bloodthorn-build
+          /tmp/bloodthorn-build/bloodthorn-presence-console --version
