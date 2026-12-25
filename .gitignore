@@ -1,0 +1,9 @@
+# Собранные бинарники и архивы
+/dist/
+/release/
+/bloodthorn-presence
+/bloodthorn-presence.exe
+*.test
+
+# Личная конфигурация с настоящим Application ID
+/config.json
