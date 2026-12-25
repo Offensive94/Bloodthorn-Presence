@@ -7,3 +7,10 @@
 
 # Личная конфигурация с настоящим Application ID
 /config.json
+/.idea/.gitignore
+/.idea/misc.xml
+/.idea/modules.xml
+/.idea/inspectionProfiles/profiles_settings.xml
+/.idea/inspectionProfiles/Project_Default.xml
+/.idea/rich_presence.iml
+/.idea/vcs.xml
