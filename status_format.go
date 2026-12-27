@@ -100,7 +100,7 @@ func formatStatus(st Status) string {
 	if st.NextSendAt != nil && !st.Paused {
 		fmt.Fprintf(&b, "Следующая отправка: через %s\n", relativeTime(st.NextSendAt, now, true))
 	}
-	if st.PauseUntil != nil && time.Now().Before(*st.PauseUntil) {
+	if st.PauseUntil != nil && now.Before(*st.PauseUntil) {
 		fmt.Fprintf(&b, "Пауза после ограничения Discord: ещё %s\n", relativeTime(st.PauseUntil, now, true))
 	}
 	if st.LastError != "" {

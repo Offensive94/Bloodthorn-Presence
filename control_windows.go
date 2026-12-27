@@ -31,8 +31,14 @@ func acquireInstanceMutex() error {
 			controlMutexErr = err
 			return
 		}
+		// CreateMutex returns a valid handle together with
+		// ERROR_ALREADY_EXISTS when the named mutex already exists; the
+		// handle must be closed in that case as well.
 		h, err := windows.CreateMutex(nil, false, name)
 		if err != nil {
+			if h != 0 {
+				_ = windows.CloseHandle(h)
+			}
 			if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 				controlMutexErr = errAlreadyRunning
 				return

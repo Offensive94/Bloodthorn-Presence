@@ -22,6 +22,7 @@ type rotatingWriter struct {
 	maxFiles int
 	file     *os.File
 	size     int64
+	closed   bool
 }
 
 func newRotatingWriter(path string, maxBytes int64, maxFiles int) (*rotatingWriter, error) {
@@ -52,8 +53,13 @@ func newRotatingWriter(path string, maxBytes int64, maxFiles int) (*rotatingWrit
 func (w *rotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return 0, os.ErrClosed
+	}
+	if w.file == nil {
+		if err := w.openLocked(); err != nil {
+			return 0, err
+		}
 	}
 	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
 		if err := w.rotateLocked(); err != nil {
@@ -63,6 +69,22 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	w.size += int64(n)
 	return n, err
+}
+
+// openLocked reopens the log file in append mode after a failed rotation so
+// that logging can recover once the underlying problem is gone.
+func (w *rotatingWriter) openLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	size := int64(0)
+	if fi, err := f.Stat(); err == nil {
+		size = fi.Size()
+	}
+	w.file = f
+	w.size = size
+	return nil
 }
 
 func (w *rotatingWriter) rotateLocked() error {
@@ -87,6 +109,7 @@ func (w *rotatingWriter) rotateLocked() error {
 func (w *rotatingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

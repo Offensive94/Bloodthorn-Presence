@@ -173,7 +173,7 @@ func TestProfiles(t *testing.T) {
 	if p, err := profilePath(base, "work"); err != nil || p != filepath.Join(dir, "profiles", "work.json") {
 		t.Errorf("profilePath(work) = %q, %v", p, err)
 	}
-	for _, bad := range []string{"../evil", "a/b", `a\b`, "..", ".", "a\nb"} {
+	for _, bad := range []string{"../evil", "a/b", `a\b`, "..", ".", ".hidden", "a\nb"} {
 		if _, err := profilePath(base, bad); err == nil {
 			t.Errorf("profilePath(%q) должен вернуть ошибку", bad)
 		}

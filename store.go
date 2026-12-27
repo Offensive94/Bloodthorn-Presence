@@ -175,7 +175,7 @@ func profilesDir(basePath string) string {
 }
 
 func validateProfileName(name string) error {
-	if name == "" || name == "." || name == ".." {
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
 		return fmt.Errorf("недопустимое имя профиля %q", name)
 	}
 	if strings.ContainsAny(name, `/\`+"\x00\r\n") {
