@@ -42,6 +42,7 @@ jobs:
           for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
             echo "Сборка $target"
             GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go build -trimpath ./...
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go vet ./...
           done
 
       - name: Пример конфигурации и --dry-run
@@ -50,6 +51,7 @@ jobs:
           go run . --config config.example.json --dry-run --once > /dev/null
           ./build.sh /tmp/bloodthorn-build
           /tmp/bloodthorn-build/bloodthorn-presence-console --version
+          /tmp/bloodthorn-build/bloodthorn-presence --version
 
   build:
     name: Сборка ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -77,28 +79,40 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Сборка бинарников
+      - name: Сборка и упаковка
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
         run: |
           set -euo pipefail
-          mkdir -p dist
-          ext=""
-          if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          go build -trimpath -ldflags "-s -w" \
-            -o "dist/bloodthorn-presence${ext}" .
-          go build -trimpath -ldflags "-s -w -X main.defaultMode=console" \
-            -o "dist/bloodthorn-presence-console${ext}" .
-          cp config.example.json dist/config.json
-          cp config.schema.json dist/
-          tar -C dist -czf "bloodthorn-presence-${GOOS}-${GOARCH}.tar.gz" .
+          package="bloodthorn-presence-${{ matrix.goos }}-${{ matrix.goarch }}"
+          stage="dist/bloodthorn-presence"
+          mkdir -p "$stage"
+          short="${GITHUB_SHA::7}"
+          VERSION="dev-${short}" COMMIT="$short" ./build.sh "$stage"
+          cp config.example.json "$stage/config.json"
+          cp config.example.json "$stage/config.example.json"
+          cp config.schema.json "$stage/config.schema.json"
+          cp README.md "$stage/README.md"
+          cp LICENSE "$stage/LICENSE"
+          mkdir -p release
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            file="${package}.zip"
+            (cd dist && zip -r -9 "../release/${file}" bloodthorn-presence)
+          else
+            file="${package}.tar.gz"
+            tar -C dist -czf "release/${file}" bloodthorn-presence
+          fi
+          sha256sum "release/${file}" > "release/${file}.sha256"
+          echo "file=${file}" >> "$GITHUB_OUTPUT"
+        id: package
 
       - name: Артефакты сборки
         uses: actions/upload-artifact@v7
         with:
           name: bloodthorn-presence-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: bloodthorn-presence-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
+          path: |
+            release/${{ steps.package.outputs.file }}
+            release/${{ steps.package.outputs.file }}.sha256
           if-no-files-found: error
           retention-days: 30

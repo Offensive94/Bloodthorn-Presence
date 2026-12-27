@@ -1,6 +1,7 @@
 name: Release
 
 # Каждый push создаёт отдельный prerelease с готовыми архивами.
+# Push тега v* создаёт обычный релиз с версией из тега.
 on:
   push:
   workflow_dispatch:
@@ -65,25 +66,22 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: "0"
+          VERSION: ${{ steps.vars.outputs.version }}
+          COMMIT: ${{ steps.vars.outputs.commit }}
+          BUILD_DATE: ${{ steps.vars.outputs.build_date }}
         run: |
           set -euo pipefail
-          ext=""
-          if [ "$GOOS" = "windows" ]; then
-            ext=".exe"
-          fi
           # Внутри архива всегда лежит папка bloodthorn-presence/ — так на неё
           # ссылаются README и инструкции, независимо от ОС и архитектуры.
-          stage="bloodthorn-presence"
-          mkdir -p "dist/${stage}"
-          go build -trimpath \
-            -ldflags "-s -w -X main.version=${{ steps.vars.outputs.version }} -X main.commit=${{ steps.vars.outputs.commit }} -X main.buildDate=${{ steps.vars.outputs.build_date }}" \
-            -o "dist/${stage}/bloodthorn-presence${ext}" .
-          cp config.example.json "dist/${stage}/config.json"
-          cp config.example.json "dist/${stage}/config.example.json"
-          cp config.schema.json "dist/${stage}/config.schema.json"
-          cp README.md "dist/${stage}/README.md"
-          ls -la "dist/${stage}"
+          stage="dist/bloodthorn-presence"
+          mkdir -p "$stage"
+          ./build.sh "$stage"
+          cp config.example.json "$stage/config.json"
+          cp config.example.json "$stage/config.example.json"
+          cp config.schema.json "$stage/config.schema.json"
+          cp README.md "$stage/README.md"
+          cp LICENSE "$stage/LICENSE"
+          ls -la "$stage"
 
       - name: Упаковка
         run: |
@@ -129,7 +127,7 @@ jobs:
           {
             echo "Bloodthorn Presence ${{ github.ref_name }}"
             echo
-            echo "Готовые сборки для Windows и Linux (x64 и arm64)."
+            echo "Готовые сборки для Windows и Linux (x64 и arm64): в каждом архиве два бинарника — GUI (по умолчанию) и консольный (`-console`)."
             echo
             echo "### Контрольные суммы SHA256"
             echo
@@ -142,12 +140,17 @@ jobs:
           cat ../RELEASE_NOTES.md
 
       - name: Создать релиз
+        if: github.ref_type == 'tag' || github.event_name != 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('build-{0}', github.run_id) }}
         run: |
           set -euo pipefail
+          flags=""
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            flags="--prerelease"
+          fi
           gh release create "$TAG" dist/* \
             --title "Bloodthorn Presence $TAG" \
             --notes-file RELEASE_NOTES.md \
-            --prerelease
+            $flags
