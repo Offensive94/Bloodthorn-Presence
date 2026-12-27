@@ -234,16 +234,24 @@ func findConfigPath(flagPath string) (string, error) {
 // reports changes. An invalid new file is logged once and ignored, so the
 // program keeps running with the last valid configuration.
 type configWatcher struct {
-	path           string
-	modTime        time.Time
-	size           int64
-	hash           [32]byte
-	lastErr        string
-	lastAppliedRaw []byte
+	path    string
+	modTime time.Time
+	size    int64
+	hash    [32]byte
+	lastErr string
+}
+
+// configCheck is the result of one configWatcher.check call.
+type configCheck struct {
+	cfg      *config.Config
+	raw      []byte
+	changed  bool
+	restored bool // файл снова совпадает с последней применённой конфигурацией
+	logMsg   string
 }
 
 func newConfigWatcher(path string, raw []byte) *configWatcher {
-	w := &configWatcher{path: path, hash: sha256.Sum256(raw), lastAppliedRaw: append([]byte(nil), raw...)}
+	w := &configWatcher{path: path, hash: sha256.Sum256(raw)}
 	if fi, err := os.Stat(path); err == nil {
 		w.modTime = fi.ModTime()
 		w.size = fi.Size()
@@ -251,41 +259,36 @@ func newConfigWatcher(path string, raw []byte) *configWatcher {
 	return w
 }
 
-// raw returns the content of the last successfully applied version.
-func (w *configWatcher) raw() []byte {
-	return append([]byte(nil), w.lastAppliedRaw...)
-}
-
-func (w *configWatcher) check() (newCfg *config.Config, changed bool, logMsg string) {
+func (w *configWatcher) check() configCheck {
 	fi, err := os.Stat(w.path)
 	if err != nil {
 		msg := fmt.Sprintf("Не удалось проверить %s: %v", w.path, err)
 		if msg == w.lastErr {
-			return nil, false, ""
+			return configCheck{}
 		}
 		w.lastErr = msg
-		return nil, false, msg
+		return configCheck{logMsg: msg}
 	}
 	if fi.IsDir() {
 		msg := fmt.Sprintf("%s является каталогом, а не файлом", w.path)
 		if msg == w.lastErr {
-			return nil, false, ""
+			return configCheck{}
 		}
 		w.lastErr = msg
-		return nil, false, msg
+		return configCheck{logMsg: msg}
 	}
 	if fi.ModTime().Equal(w.modTime) && fi.Size() == w.size {
-		return nil, false, ""
+		return configCheck{}
 	}
 
 	raw, err := os.ReadFile(w.path)
 	if err != nil {
 		msg := fmt.Sprintf("Не удалось прочитать %s: %v", w.path, err)
 		if msg == w.lastErr {
-			return nil, false, ""
+			return configCheck{}
 		}
 		w.lastErr = msg
-		return nil, false, msg
+		return configCheck{logMsg: msg}
 	}
 	// Remember the new stat values even when the content turns out to be
 	// invalid, so the same broken file is not re-parsed every two seconds.
@@ -294,22 +297,22 @@ func (w *configWatcher) check() (newCfg *config.Config, changed bool, logMsg str
 
 	h := sha256.Sum256(raw)
 	if h == w.hash {
+		restored := w.lastErr != ""
 		w.lastErr = ""
-		return nil, false, ""
+		return configCheck{restored: restored}
 	}
-	newCfg, err = config.Parse(raw)
+	newCfg, err := config.Parse(raw)
 	if err != nil {
 		msg := fmt.Sprintf("Новая конфигурация %s не применена, продолжаю со старой:\n%v", w.path, err)
 		if msg == w.lastErr {
-			return nil, false, ""
+			return configCheck{}
 		}
 		w.lastErr = msg
-		return nil, false, msg
+		return configCheck{logMsg: msg}
 	}
 	w.hash = h
-	w.lastAppliedRaw = append(w.lastAppliedRaw[:0], raw...)
 	w.lastErr = ""
-	return newCfg, true, ""
+	return configCheck{cfg: newCfg, raw: raw, changed: true}
 }
 
 func logStartup(logger *log.Logger, cfg *config.Config, eff time.Duration) {
@@ -381,12 +384,12 @@ func runDryRun(ctx context.Context, opts options, cfg *config.Config, cfgPath st
 			}
 			timer.Reset(eff)
 		case <-cfgTicker.C:
-			newCfg, changed, msg := watcher.check()
-			if msg != "" {
-				logger.Print(msg)
+			res := watcher.check()
+			if res.logMsg != "" {
+				logger.Print(res.logMsg)
 			}
-			if changed {
-				cfg = newCfg
+			if res.changed {
+				cfg = res.cfg
 				gen.Update(cfg.Activity)
 				eff = cfg.EffectiveInterval()
 				logger.Printf("Конфигурация перезагружена: интервал отправки %s", eff)

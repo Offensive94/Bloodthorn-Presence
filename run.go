@@ -48,12 +48,17 @@ func runDaemon(ctx context.Context, opts options, res *resolvedConfig, logger *l
 				}
 				return nil
 			}
-			if e == nil && resp.Error != "" && !switched {
-				return fmt.Errorf("bloodthorn-presence уже запущен: %s", resp.Error)
-			}
 			if switched {
+				// The profile was already switched successfully; showing the
+				// window is best-effort (a headless instance has no window).
 				return nil
 			}
+			if e == nil && resp.Error != "" {
+				return fmt.Errorf("bloodthorn-presence уже запущен: %s", resp.Error)
+			}
+		}
+		if switched {
+			return nil
 		}
 		return errAlreadyRunning
 	}

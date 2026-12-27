@@ -347,17 +347,21 @@ func (e *engine) run(res *resolvedConfig) {
 			return nil
 		}
 
-		newCfg, changed, msg := watcher.check()
-		if msg != "" {
-			if msg != configError {
-				failReload(msg)
+		res := watcher.check()
+		if res.logMsg != "" {
+			if res.logMsg != configError {
+				failReload(res.logMsg)
 			}
-		} else if changed {
-			configError = ""
-		}
-		if !changed || msg != "" {
 			return nil
 		}
+		if res.restored {
+			configError = ""
+			return nil
+		}
+		if !res.changed {
+			return nil
+		}
+		newCfg := res.cfg
 		if newCfg.ClientID == config.PlaceholderClientID {
 			msg := fmt.Sprintf("Новая конфигурация %s не применена: client_id равен значению из примера (%s)", activePath, config.PlaceholderClientID)
 			if msg != configError {
@@ -365,7 +369,7 @@ func (e *engine) run(res *resolvedConfig) {
 			}
 			return nil
 		}
-		applyNewConfig(newCfg, watcher.raw(), activePath, profile, true,
+		applyNewConfig(newCfg, res.raw, activePath, profile, true,
 			fmt.Sprintf("Конфигурация перезагружена: интервал отправки %s", newCfg.EffectiveInterval()))
 		return nil
 	}
@@ -568,6 +572,9 @@ func (e *engine) run(res *resolvedConfig) {
 			if paused {
 				paused = false
 				nextSendAt = time.Now()
+				if pauseUntil.After(nextSendAt) {
+					nextSendAt = pauseUntil
+				}
 				e.logger.Print("Пауза снята.")
 			}
 			resp = okStatus(buildStatus())
@@ -631,6 +638,12 @@ func (e *engine) run(res *resolvedConfig) {
 		ec.reply <- resp
 		return stop
 	}
+
+	// One ticker for file watching is kept for the whole run so that config
+	// checks happen reliably every configCheckInterval, regardless of how
+	// short the reconnect/send sleeps are.
+	cfgTicker := time.NewTicker(configCheckInterval)
+	defer cfgTicker.Stop()
 
 	var stopRequested bool
 loop:
@@ -749,7 +762,6 @@ loop:
 			delay = configCheckInterval
 		}
 		waitTimer := time.NewTimer(delay)
-		cfgTicker := time.NewTicker(configCheckInterval)
 
 		var clientDone <-chan struct{}
 		if client != nil {
@@ -759,20 +771,15 @@ loop:
 		select {
 		case <-e.ctx.Done():
 			waitTimer.Stop()
-			cfgTicker.Stop()
 			break loop
 		case <-cfgTicker.C:
 			waitTimer.Stop()
-			cfgTicker.Stop()
 			_ = reloadFromWatcher(false)
 		case <-waitTimer.C:
-			cfgTicker.Stop()
 		case <-clientDone:
 			waitTimer.Stop()
-			cfgTicker.Stop()
 		case ec := <-e.cmdCh:
 			waitTimer.Stop()
-			cfgTicker.Stop()
 			if handleCommand(ec) {
 				stopRequested = true
 				e.cancel()
