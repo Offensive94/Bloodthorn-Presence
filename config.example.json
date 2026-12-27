@@ -13,6 +13,7 @@
     "status_display_type": [0, 1, 2],
     "instance": false,
     "text_fields": ["details", "state", "large_text", "small_text"],
+    "shuffle_bag": false,
     "texts": [
       "Текст 1",
       "Текст 2",
