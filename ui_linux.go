@@ -90,14 +90,16 @@ var (
 	gtkInitErr  error
 	gtk         gtkBindings
 
-	gtkCbClicked  uintptr
-	gtkCbCombo    uintptr
-	gtkCbEntry    uintptr
-	gtkCbDelete   uintptr
-	gtkCbTimer    uintptr
-	gtkCbShowIdle uintptr
-	gtkCbQuitIdle uintptr
-	gtkCurrent    *gtkUI
+	gtkCbClicked      uintptr
+	gtkCbCombo        uintptr
+	gtkCbEntry        uintptr
+	gtkCbDelete       uintptr
+	gtkCbDialogDelete uintptr
+	gtkCbTimer        uintptr
+	gtkCbShowIdle     uintptr
+	gtkCbQuitIdle     uintptr
+	gtkCbMainIdle     uintptr
+	gtkCurrent        *gtkUI
 )
 
 func initGTK() error {
@@ -189,9 +191,11 @@ func initGTK() error {
 		gtkCbCombo = purego.NewCallback(gtkOnComboChanged)
 		gtkCbEntry = purego.NewCallback(gtkOnClicked)
 		gtkCbDelete = purego.NewCallback(gtkOnDeleteEvent)
+		gtkCbDialogDelete = purego.NewCallback(gtkOnDialogDelete)
 		gtkCbTimer = purego.NewCallback(gtkOnTimer)
 		gtkCbShowIdle = purego.NewCallback(gtkOnShowIdle)
 		gtkCbQuitIdle = purego.NewCallback(gtkOnQuitIdle)
+		gtkCbMainIdle = purego.NewCallback(gtkOnMainIdle)
 	})
 	return gtkInitErr
 }
@@ -295,6 +299,11 @@ type gtkUI struct {
 	dialogEntry  uintptr
 	dialogAction func(string)
 
+	cbMu           sync.Mutex
+	cbQueue        []func()
+	statusInFlight bool
+	statusPending  bool
+
 	statusText    string
 	messageText   string
 	pauseText     string
@@ -346,7 +355,7 @@ func runUI(ctx context.Context, eng *engine, bridge *uiBridge, logger *log.Logge
 	)
 	bridge.setQuit(func() { gtk.gIdleAdd(gtkCbQuitIdle, 0) })
 
-	ui.refreshStatus()
+	ui.requestStatus()
 	gtk.gtkWidgetShowAll(ui.window)
 	gtk.gTimeoutAdd(1000, gtkCbTimer, 0)
 	gtk.gtkMain()
@@ -464,6 +473,7 @@ func (ui *gtkUI) build() {
 	gtk.gtkWindowSetDefault(dialog, 520, 120)
 	gtk.gtkWindowSetModal(dialog, 1)
 	gtk.gtkWindowSetTrans(dialog, window)
+	gtk.gSignalConnect(dialog, "delete-event", gtkCbDialogDelete, 0, 0, 0)
 	ui.dialog = dialog
 	dbox := newGTKBox(1, 8)
 	gtk.gtkWidgetMarginS(dbox, 12)
@@ -553,8 +563,62 @@ func (ui *gtkUI) rebuildCombo(profiles []string, current string) {
 	ui.curProfile = current
 }
 
-func (ui *gtkUI) refreshStatus() {
-	resp := ui.eng.do(Command{Cmd: "status"})
+// post schedules fn on the GTK main thread. It is safe to call from any
+// goroutine; g_idle_add is thread-safe.
+func (ui *gtkUI) post(fn func()) {
+	ui.cbMu.Lock()
+	ui.cbQueue = append(ui.cbQueue, fn)
+	ui.cbMu.Unlock()
+	gtk.gIdleAdd(gtkCbMainIdle, 0)
+}
+
+func (ui *gtkUI) drainCallbacks() {
+	ui.cbMu.Lock()
+	calls := ui.cbQueue
+	ui.cbQueue = nil
+	ui.cbMu.Unlock()
+	for _, fn := range calls {
+		fn()
+	}
+}
+
+// runCommand executes an engine command without blocking the GTK loop and
+// delivers the response back on the GTK thread.
+func (ui *gtkUI) runCommand(cmd Command, done func(Response)) {
+	go func() {
+		resp := ui.eng.do(cmd)
+		ui.post(func() { done(resp) })
+	}()
+}
+
+// runAsync runs a blocking helper (file IO, xdg-open) in the background and
+// delivers its error on the GTK thread.
+func (ui *gtkUI) runAsync(fn func() error, done func(error)) {
+	go func() {
+		err := fn()
+		ui.post(func() { done(err) })
+	}()
+}
+
+// requestStatus asks the engine for a fresh status snapshot. At most one
+// request is in flight, so a busy engine never accumulates queries.
+func (ui *gtkUI) requestStatus() {
+	if ui.statusInFlight {
+		ui.statusPending = true
+		return
+	}
+	ui.statusInFlight = true
+	ui.runCommand(Command{Cmd: "status"}, func(resp Response) {
+		ui.statusInFlight = false
+		ui.applyStatus(resp)
+		if ui.statusPending {
+			ui.statusPending = false
+			ui.requestStatus()
+		}
+	})
+}
+
+func (ui *gtkUI) applyStatus(resp Response) {
 	st, err := decodeStatus(resp)
 	if err != nil {
 		ui.setStatusLabel("Нет связи с движком: " + err.Error())
@@ -600,6 +664,7 @@ func (ui *gtkUI) refreshStatus() {
 func (ui *gtkUI) showWindow() {
 	gtk.gtkWidgetShowAll(ui.window)
 	gtk.gtkWindowPresent(ui.window)
+	ui.requestStatus()
 }
 
 func (ui *gtkUI) askPath(title, initial string, action func(string)) {
@@ -610,6 +675,16 @@ func (ui *gtkUI) askPath(title, initial string, action func(string)) {
 	gtk.gtkWindowPresent(ui.dialog)
 }
 
+func (ui *gtkUI) openConfigFile(path string) {
+	ui.runAsync(func() error {
+		return exec.Command("xdg-open", path).Start()
+	}, func(err error) {
+		if err != nil {
+			ui.setMessage("Не удалось открыть файл: " + err.Error())
+		}
+	})
+}
+
 func (ui *gtkUI) onAction(action int) {
 	switch action {
 	case gtkActPause:
@@ -617,35 +692,38 @@ func (ui *gtkUI) onAction(action int) {
 		if ui.lastPaused {
 			cmd = "resume"
 		}
-		resp := ui.eng.do(Command{Cmd: cmd})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-		} else {
-			ui.setMessage("")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: cmd}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+			} else {
+				ui.setMessage("")
+			}
+			ui.requestStatus()
+		})
 	case gtkActNext:
-		resp := ui.eng.do(Command{Cmd: "next"})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-		} else {
-			ui.setMessage("Активность отправлена.")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "next"}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+			} else {
+				ui.setMessage("Активность отправлена.")
+			}
+			ui.requestStatus()
+		})
 	case gtkActAdd:
 		value := strings.TrimSpace(gtk.gtkEntryGetText(ui.entry))
 		if value == "" {
 			ui.setMessage("Введите текст.")
 			return
 		}
-		resp := ui.eng.do(Command{Cmd: "add-text", Arg: value})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-			return
-		}
-		gtk.gtkEntrySetText(ui.entry, "")
-		ui.setMessage("Текст добавлен.")
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "add-text", Arg: value}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+				return
+			}
+			gtk.gtkEntrySetText(ui.entry, "")
+			ui.setMessage("Текст добавлен.")
+			ui.requestStatus()
+		})
 	case gtkActDelete:
 		row := gtk.gtkListBoxGetSel(ui.list)
 		if row == 0 {
@@ -656,13 +734,14 @@ func (ui *gtkUI) onAction(action int) {
 		if idx < 0 {
 			return
 		}
-		resp := ui.eng.do(Command{Cmd: "remove-text", Arg: strconv.Itoa(int(idx))})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-			return
-		}
-		ui.setMessage("Текст удалён.")
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "remove-text", Arg: strconv.Itoa(int(idx))}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+				return
+			}
+			ui.setMessage("Текст удалён.")
+			ui.requestStatus()
+		})
 	case gtkActImport:
 		base := ui.lastConfig
 		if base == "" {
@@ -673,12 +752,14 @@ func (ui *gtkUI) onAction(action int) {
 			initial = base
 		}
 		ui.askPath("Импорт конфигурации", initial, func(path string) {
-			if err := doImportFromFile(ui.eng, path); err != nil {
-				ui.setMessage("Ошибка импорта: " + err.Error())
-				return
-			}
-			ui.setMessage("Конфигурация импортирована.")
-			ui.refreshStatus()
+			ui.runAsync(func() error { return doImportFromFile(ui.eng, path) }, func(err error) {
+				if err != nil {
+					ui.setMessage("Ошибка импорта: " + err.Error())
+					return
+				}
+				ui.setMessage("Конфигурация импортирована.")
+				ui.requestStatus()
+			})
 		})
 	case gtkActExport:
 		initial := ""
@@ -686,36 +767,39 @@ func (ui *gtkUI) onAction(action int) {
 			initial = strings.TrimSuffix(ui.lastConfig, ".json") + ".export.json"
 		}
 		ui.askPath("Экспорт конфигурации", initial, func(path string) {
-			if err := doExportToFile(ui.eng, path); err != nil {
-				ui.setMessage("Ошибка экспорта: " + err.Error())
-				return
-			}
-			ui.setMessage("Конфигурация экспортирована: " + path)
+			ui.runAsync(func() error { return doExportToFile(ui.eng, path) }, func(err error) {
+				if err != nil {
+					ui.setMessage("Ошибка экспорта: " + err.Error())
+					return
+				}
+				ui.setMessage("Конфигурация экспортирована: " + path)
+			})
 		})
 	case gtkActRollback:
-		resp := ui.eng.do(Command{Cmd: "rollback"})
-		if !resp.OK {
-			ui.setMessage("Ошибка отката: " + resp.Error)
-		} else {
-			ui.setMessage("Конфигурация восстановлена из резервной копии.")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "rollback"}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка отката: " + resp.Error)
+			} else {
+				ui.setMessage("Конфигурация восстановлена из резервной копии.")
+			}
+			ui.requestStatus()
+		})
 	case gtkActOpenConfig:
 		path := ui.lastConfig
 		if path == "" {
-			if resp := ui.eng.do(Command{Cmd: "status"}); resp.OK {
-				if st, err := decodeStatus(resp); err == nil {
-					path = st.ConfigPath
+			ui.runCommand(Command{Cmd: "status"}, func(resp Response) {
+				st, err := decodeStatus(resp)
+				if err != nil || st.ConfigPath == "" {
+					ui.setMessage("Путь к конфигурации неизвестен.")
+					return
 				}
-			}
-		}
-		if path == "" {
-			ui.setMessage("Путь к конфигурации неизвестен.")
+				ui.lastConfig = st.ConfigPath
+				ui.applyStatus(resp)
+				ui.openConfigFile(st.ConfigPath)
+			})
 			return
 		}
-		if err := exec.Command("xdg-open", path).Start(); err != nil {
-			ui.setMessage("Не удалось открыть файл: " + err.Error())
-		}
+		ui.openConfigFile(path)
 	case gtkActDialogOK:
 		path := strings.TrimSpace(gtk.gtkEntryGetText(ui.dialogEntry))
 		gtk.gtkWidgetHide(ui.dialog)
@@ -746,18 +830,20 @@ func gtkOnComboChanged(combo, data uintptr) {
 		return
 	}
 	name := ui.profiles[idx]
-	resp := ui.eng.do(Command{Cmd: "switch-profile", Arg: name})
-	if !resp.OK {
-		ui.setMessage("Ошибка переключения профиля: " + resp.Error)
-		// Restore the previous selection.
-		ui.suppressCombo = true
-		gtk.gtkComboSetActive(ui.combo, ui.comboIdx)
-		ui.suppressCombo = false
-		return
-	}
-	ui.comboIdx = idx
-	ui.setMessage("Профиль переключён: " + name)
-	ui.refreshStatus()
+	ui.runCommand(Command{Cmd: "switch-profile", Arg: name}, func(resp Response) {
+		if !resp.OK {
+			ui.setMessage("Ошибка переключения профиля: " + resp.Error)
+			// Restore the previous selection.
+			ui.suppressCombo = true
+			gtk.gtkComboSetActive(ui.combo, ui.comboIdx)
+			ui.suppressCombo = false
+			return
+		}
+		ui.comboIdx = idx
+		ui.curProfile = name
+		ui.setMessage("Профиль переключён: " + name)
+		ui.requestStatus()
+	})
 }
 
 func gtkOnDeleteEvent(widget, event, data uintptr) int32 {
@@ -772,6 +858,15 @@ func gtkOnDeleteEvent(widget, event, data uintptr) int32 {
 	return 1
 }
 
+func gtkOnDialogDelete(widget, event, data uintptr) int32 {
+	ui := gtkCurrent
+	if ui != nil && ui.dialog != 0 {
+		gtk.gtkWidgetHide(ui.dialog)
+		ui.dialogAction = nil
+	}
+	return 1
+}
+
 func gtkOnTimer(data uintptr) int32 {
 	ui := gtkCurrent
 	if ui == nil {
@@ -782,9 +877,18 @@ func gtkOnTimer(data uintptr) int32 {
 		return 0
 	}
 	if gtk.gtkWidgetVisible(ui.window) != 0 {
-		ui.refreshStatus()
+		ui.requestStatus()
 	}
 	return 1
+}
+
+func gtkOnMainIdle(data uintptr) int32 {
+	ui := gtkCurrent
+	if ui == nil {
+		return 0
+	}
+	ui.drainCallbacks()
+	return 0
 }
 
 func gtkOnShowIdle(data uintptr) int32 {

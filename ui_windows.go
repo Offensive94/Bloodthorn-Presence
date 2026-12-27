@@ -92,6 +92,7 @@ const (
 	wmAppShow         = wmApp + 2
 	wmAppQuit         = wmApp + 3
 	wmAppNotify       = wmApp + 4
+	wmAppAsync        = wmApp + 5
 )
 
 // Control styles.
@@ -182,6 +183,7 @@ const (
 	ofnOverwritePrompt = 0x00000002
 	ofnHideReadOnly    = 0x00000004
 	ofnNoChangeDir     = 0x00000008
+	ofnExplorer        = 0x00080000
 	ofnPathMustExist   = 0x00000800
 	ofnFileMustExist   = 0x00001000
 )
@@ -336,6 +338,11 @@ type winUI struct {
 
 	notifyMu      sync.Mutex
 	pendingNotify *notifyMessage
+
+	cbMu           sync.Mutex
+	cbQueue        []func()
+	statusInFlight bool
+	statusPending  bool
 }
 
 var (
@@ -372,7 +379,7 @@ func runUI(ctx context.Context, eng *engine, bridge *uiBridge, logger *log.Logge
 	)
 	bridge.setQuit(func() { procPostMessageW.Call(ui.hwnd, wmAppQuit, 0, 0) })
 
-	ui.refreshStatus()
+	ui.requestStatus()
 	ui.showWindow()
 	ui.timerOn = true
 	procSetTimer.Call(ui.hwnd, 1, 1000, 0)
@@ -541,6 +548,7 @@ func (ui *winUI) showWindow() {
 		ui.timerOn = true
 		procSetTimer.Call(ui.hwnd, 1, 1000, 0)
 	}
+	ui.requestStatus()
 }
 
 func (ui *winUI) hideWindow() {
@@ -652,8 +660,62 @@ func (ui *winUI) setPauseLabel(text string) {
 	winSendText(ui.pauseBtn, wmSetText, 0, text)
 }
 
-func (ui *winUI) refreshStatus() {
-	resp := ui.eng.do(Command{Cmd: "status"})
+// post schedules fn on the window thread. It is safe to call from any
+// goroutine; PostMessageW marshals the work onto the message loop.
+func (ui *winUI) post(fn func()) {
+	ui.cbMu.Lock()
+	ui.cbQueue = append(ui.cbQueue, fn)
+	ui.cbMu.Unlock()
+	procPostMessageW.Call(ui.hwnd, wmAppAsync, 0, 0)
+}
+
+func (ui *winUI) drainCallbacks() {
+	ui.cbMu.Lock()
+	calls := ui.cbQueue
+	ui.cbQueue = nil
+	ui.cbMu.Unlock()
+	for _, fn := range calls {
+		fn()
+	}
+}
+
+// runCommand executes an engine command without blocking the window thread
+// and delivers the response back on the window thread.
+func (ui *winUI) runCommand(cmd Command, done func(Response)) {
+	go func() {
+		resp := ui.eng.do(cmd)
+		ui.post(func() { done(resp) })
+	}()
+}
+
+// runAsync runs a blocking helper (file IO, ShellExecuteW) in the background
+// and delivers its error on the window thread.
+func (ui *winUI) runAsync(fn func() error, done func(error)) {
+	go func() {
+		err := fn()
+		ui.post(func() { done(err) })
+	}()
+}
+
+// requestStatus asks the engine for a fresh status snapshot. At most one
+// request is in flight, so a busy engine never accumulates queries.
+func (ui *winUI) requestStatus() {
+	if ui.statusInFlight {
+		ui.statusPending = true
+		return
+	}
+	ui.statusInFlight = true
+	ui.runCommand(Command{Cmd: "status"}, func(resp Response) {
+		ui.statusInFlight = false
+		ui.applyStatus(resp)
+		if ui.statusPending {
+			ui.statusPending = false
+			ui.requestStatus()
+		}
+	})
+}
+
+func (ui *winUI) applyStatus(resp Response) {
 	st, err := decodeStatus(resp)
 	if err != nil {
 		ui.setStatusLabel("Нет связи с движком: " + err.Error())
@@ -724,6 +786,14 @@ func (ui *winUI) refreshStatus() {
 	}
 }
 
+func (ui *winUI) openConfigFile(path string) {
+	ui.runAsync(func() error { return openWithShell(path) }, func(err error) {
+		if err != nil {
+			ui.setMessage("Не удалось открыть файл: " + err.Error())
+		}
+	})
+}
+
 func (ui *winUI) onAction(id int) {
 	switch id {
 	case idPause:
@@ -731,35 +801,38 @@ func (ui *winUI) onAction(id int) {
 		if ui.lastPaused {
 			cmd = "resume"
 		}
-		resp := ui.eng.do(Command{Cmd: cmd})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-		} else {
-			ui.setMessage("")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: cmd}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+			} else {
+				ui.setMessage("")
+			}
+			ui.requestStatus()
+		})
 	case idNext:
-		resp := ui.eng.do(Command{Cmd: "next"})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-		} else {
-			ui.setMessage("Активность отправлена.")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "next"}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+			} else {
+				ui.setMessage("Активность отправлена.")
+			}
+			ui.requestStatus()
+		})
 	case idAdd:
 		value := strings.TrimSpace(winGetText(ui.entry))
 		if value == "" {
 			ui.setMessage("Введите текст.")
 			return
 		}
-		resp := ui.eng.do(Command{Cmd: "add-text", Arg: value})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-			return
-		}
-		winSendText(ui.entry, wmSetText, 0, "")
-		ui.setMessage("Текст добавлен.")
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "add-text", Arg: value}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+				return
+			}
+			winSendText(ui.entry, wmSetText, 0, "")
+			ui.setMessage("Текст добавлен.")
+			ui.requestStatus()
+		})
 	case idDelete:
 		sel, _, _ := procSendMessageW.Call(ui.list, lbGetCurSel, 0, 0)
 		idx := int32(sel)
@@ -767,24 +840,27 @@ func (ui *winUI) onAction(id int) {
 			ui.setMessage("Выберите текст в списке.")
 			return
 		}
-		resp := ui.eng.do(Command{Cmd: "remove-text", Arg: strconv.Itoa(int(idx))})
-		if !resp.OK {
-			ui.setMessage("Ошибка: " + resp.Error)
-			return
-		}
-		ui.setMessage("Текст удалён.")
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "remove-text", Arg: strconv.Itoa(int(idx))}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка: " + resp.Error)
+				return
+			}
+			ui.setMessage("Текст удалён.")
+			ui.requestStatus()
+		})
 	case idImport:
 		path, ok := fileDialog(ui.hwnd, true, "Импорт конфигурации", "")
 		if !ok {
 			return
 		}
-		if err := doImportFromFile(ui.eng, path); err != nil {
-			ui.setMessage("Ошибка импорта: " + err.Error())
-			return
-		}
-		ui.setMessage("Конфигурация импортирована.")
-		ui.refreshStatus()
+		ui.runAsync(func() error { return doImportFromFile(ui.eng, path) }, func(err error) {
+			if err != nil {
+				ui.setMessage("Ошибка импорта: " + err.Error())
+				return
+			}
+			ui.setMessage("Конфигурация импортирована.")
+			ui.requestStatus()
+		})
 	case idExport:
 		initial := "config.export.json"
 		if ui.lastConfig != "" {
@@ -794,38 +870,53 @@ func (ui *winUI) onAction(id int) {
 		if !ok {
 			return
 		}
-		if err := doExportToFile(ui.eng, path); err != nil {
-			ui.setMessage("Ошибка экспорта: " + err.Error())
-			return
-		}
-		ui.setMessage("Конфигурация экспортирована: " + path)
+		ui.runAsync(func() error { return doExportToFile(ui.eng, path) }, func(err error) {
+			if err != nil {
+				ui.setMessage("Ошибка экспорта: " + err.Error())
+				return
+			}
+			ui.setMessage("Конфигурация экспортирована: " + path)
+		})
 	case idRollback:
-		resp := ui.eng.do(Command{Cmd: "rollback"})
-		if !resp.OK {
-			ui.setMessage("Ошибка отката: " + resp.Error)
-		} else {
-			ui.setMessage("Конфигурация восстановлена из резервной копии.")
-		}
-		ui.refreshStatus()
+		ui.runCommand(Command{Cmd: "rollback"}, func(resp Response) {
+			if !resp.OK {
+				ui.setMessage("Ошибка отката: " + resp.Error)
+			} else {
+				ui.setMessage("Конфигурация восстановлена из резервной копии.")
+			}
+			ui.requestStatus()
+		})
 	case idOpenConfig:
 		path := ui.lastConfig
 		if path == "" {
+			ui.runCommand(Command{Cmd: "status"}, func(resp Response) {
+				st, err := decodeStatus(resp)
+				if err != nil || st.ConfigPath == "" {
+					return
+				}
+				ui.lastConfig = st.ConfigPath
+				ui.applyStatus(resp)
+				ui.openConfigFile(st.ConfigPath)
+			})
 			return
 		}
-		openWithShell(path)
+		ui.openConfigFile(path)
 	}
 }
 
-func openWithShell(path string) {
+func openWithShell(path string) error {
 	op, _ := windows.UTF16PtrFromString("open")
 	file, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return
+		return err
 	}
 	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(op)), uintptr(unsafe.Pointer(file)), 0, 0, 1)
 	runtime.KeepAlive(op)
 	runtime.KeepAlive(file)
-	_ = r
+	if r <= 32 {
+		return fmt.Errorf("ShellExecuteW вернул код %d", r)
+	}
+	return nil
 }
 
 func fileDialog(owner uintptr, open bool, title, initial string) (string, bool) {
@@ -847,12 +938,12 @@ func fileDialog(owner uintptr, open bool, title, initial string) (string, bool) 
 	ofn.nMaxFile = uint32(len(fileBuf))
 	ofn.lpstrTitle = titleP
 	if open {
-		ofn.flags = ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir | ofnHideReadOnly
+		ofn.flags = ofnExplorer | ofnFileMustExist | ofnPathMustExist | ofnNoChangeDir | ofnHideReadOnly
 	} else {
 		defExt, _ := windows.UTF16PtrFromString("json")
 		ofn.lpstrDefExt = defExt
 		defer runtime.KeepAlive(defExt)
-		ofn.flags = ofnOverwritePrompt | ofnPathMustExist | ofnNoChangeDir | ofnHideReadOnly
+		ofn.flags = ofnExplorer | ofnOverwritePrompt | ofnPathMustExist | ofnNoChangeDir | ofnHideReadOnly
 	}
 	var r uintptr
 	if open {
@@ -895,10 +986,16 @@ func (ui *winUI) showTrayMenu() {
 	switch cmd {
 	case 1:
 		ui.showWindow()
-	case 2:
-		ui.eng.do(Command{Cmd: "pause"})
-	case 3:
-		ui.eng.do(Command{Cmd: "resume"})
+	case 2, 3:
+		name := "pause"
+		if cmd == 3 {
+			name = "resume"
+		}
+		ui.runCommand(Command{Cmd: name}, func(Response) {
+			if v, _, _ := procIsWindowVisible.Call(ui.hwnd); v != 0 {
+				ui.requestStatus()
+			}
+		})
 	case 4:
 		go ui.eng.do(Command{Cmd: "stop"})
 	}
@@ -925,7 +1022,7 @@ func winWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		if wParam == 1 {
 			v, _, _ := procIsWindowVisible.Call(ui.hwnd)
 			if v != 0 {
-				ui.refreshStatus()
+				ui.requestStatus()
 			}
 		}
 		return 0
@@ -959,17 +1056,19 @@ func winWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				idx := int(int32(sel))
 				if idx >= 0 && idx < len(ui.profiles) && idx != ui.comboIdx {
 					name := ui.profiles[idx]
-					resp := ui.eng.do(Command{Cmd: "switch-profile", Arg: name})
-					if !resp.OK {
-						ui.setMessage("Ошибка переключения профиля: " + resp.Error)
-						ui.suppressCombo = true
-						procSendMessageW.Call(ui.combo, cbSetCurSel, uintptr(ui.comboIdx), 0)
-						ui.suppressCombo = false
-					} else {
+					ui.runCommand(Command{Cmd: "switch-profile", Arg: name}, func(resp Response) {
+						if !resp.OK {
+							ui.setMessage("Ошибка переключения профиля: " + resp.Error)
+							ui.suppressCombo = true
+							procSendMessageW.Call(ui.combo, cbSetCurSel, uintptr(ui.comboIdx), 0)
+							ui.suppressCombo = false
+							return
+						}
 						ui.comboIdx = idx
+						ui.curProfile = name
 						ui.setMessage("Профиль переключён: " + name)
-						ui.refreshStatus()
-					}
+						ui.requestStatus()
+					})
 				}
 			}
 			return 0
@@ -979,7 +1078,7 @@ func winWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmAppTray:
-		switch uint32(lParam) {
+		switch uint32(lParam & 0xFFFF) {
 		case 0x0202, 0x0203: // WM_LBUTTONUP, WM_LBUTTONDBLCLK
 			ui.showWindow()
 		case 0x0205, 0x007B: // WM_RBUTTONUP, WM_CONTEXTMENU
@@ -995,6 +1094,9 @@ func winWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmAppNotify:
 		ui.flushNotify()
+		return 0
+	case wmAppAsync:
+		ui.drainCallbacks()
 		return 0
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)

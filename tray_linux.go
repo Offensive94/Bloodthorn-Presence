@@ -50,8 +50,16 @@ func startLinuxTray(app *gtkUI) *linuxTray {
 		return nil
 	}
 	t := &linuxTray{app: app, conn: conn, busName: trayBusName}
+	cleanup := func() {
+		_ = conn.Export(nil, trayMenuPath, dbusMenuIface)
+		_ = conn.Export(nil, trayMenuPath, "org.freedesktop.DBus.Properties")
+		_ = conn.Export(nil, trayObject, "org.kde.StatusNotifierItem")
+		_ = conn.Export(nil, trayObject, "org.freedesktop.DBus.Properties")
+		_, _ = conn.ReleaseName(trayBusName)
+	}
 
 	if err := conn.Export(t, trayObject, "org.kde.StatusNotifierItem"); err != nil {
+		cleanup()
 		return nil
 	}
 	sniProps := map[string]map[string]*prop.Prop{
@@ -66,7 +74,7 @@ func startLinuxTray(app *gtkUI) *linuxTray {
 		},
 	}
 	if _, err := prop.Export(conn, trayObject, sniProps); err != nil {
-		_, _ = conn.ReleaseName(trayBusName)
+		cleanup()
 		return nil
 	}
 	menuProps := map[string]map[string]*prop.Prop{
@@ -77,11 +85,11 @@ func startLinuxTray(app *gtkUI) *linuxTray {
 		},
 	}
 	if _, err := prop.Export(conn, trayMenuPath, menuProps); err != nil {
-		_, _ = conn.ReleaseName(trayBusName)
+		cleanup()
 		return nil
 	}
 	if err := conn.Export(t, trayMenuPath, dbusMenuIface); err != nil {
-		_, _ = conn.ReleaseName(trayBusName)
+		cleanup()
 		return nil
 	}
 
@@ -89,7 +97,7 @@ func startLinuxTray(app *gtkUI) *linuxTray {
 	call := watcher.Call(watcherIface+".RegisterStatusNotifierItem", 0, t.busName)
 	if call.Err != nil {
 		// No tray host is listening; do not keep a half-registered name.
-		_, _ = conn.ReleaseName(trayBusName)
+		cleanup()
 		return nil
 	}
 	return t
@@ -99,6 +107,10 @@ func (t *linuxTray) close() {
 	if t == nil || t.conn == nil {
 		return
 	}
+	_ = t.conn.Export(nil, trayMenuPath, dbusMenuIface)
+	_ = t.conn.Export(nil, trayMenuPath, "org.freedesktop.DBus.Properties")
+	_ = t.conn.Export(nil, trayObject, "org.kde.StatusNotifierItem")
+	_ = t.conn.Export(nil, trayObject, "org.freedesktop.DBus.Properties")
 	_, _ = t.conn.ReleaseName(t.busName)
 }
 
@@ -170,13 +182,11 @@ func (t *linuxTray) Event(id int32, eventID string, data dbus.Variant, timestamp
 	case 1:
 		t.app.bridge.requestShow()
 	case 2:
-		t.app.eng.do(Command{Cmd: "pause"})
+		go t.app.eng.do(Command{Cmd: "pause"})
 	case 3:
-		t.app.eng.do(Command{Cmd: "resume"})
+		go t.app.eng.do(Command{Cmd: "resume"})
 	case 4:
-		go func() {
-			t.app.eng.do(Command{Cmd: "stop"})
-		}()
+		go t.app.eng.do(Command{Cmd: "stop"})
 	}
 	return nil
 }
